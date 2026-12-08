@@ -8,6 +8,7 @@ VORTEX_REPO="${VORTEX_REPO:-/srv/vortex/vortex}"
 VORTEX_LOGS="${VORTEX_LOGS:-/srv/vortex/logs}"
 VORTEX_MEDIA="${VORTEX_MEDIA:-$HOME/vortex-media}"
 VORTEX_ASSETS="/usr/share/rpi-camera-assets"
+VORTEX_LOGGER_PY="${VORTEX_LOGGER_PY:-/srv/vortex/venv-logger/bin/python}"
 
 vx-help() {
   cat <<'EOF'
@@ -19,7 +20,8 @@ Vortex commands
   vx-ai-restart    restart the LLM server and Open WebUI (asks for sudo)
   vx-ai-logs       last 50 lines of the LLM server log
   vx-filter-check  is the Open WebUI log filter enabled? (is_active must be 1)
-  vrec [s]         FLIGHT: start recording video + detection log in the background,
+  vrec [s]         FLIGHT: start recording video + detection log + Pixhawk telemetry
+                   (if plugged in by USB) in the background,
                    stops by itself after s seconds (default 600 = 10 min). Survives SSH dropping
   vstop            FLIGHT: stop the recording early (file is finalized properly)
   vstat            FLIGHT: recording? which file, how long, detections so far
@@ -69,10 +71,30 @@ vx-filter-check() {
 
 _vx_countdown() { local i; for i in 3 2 1; do echo "$i..."; sleep 1; done; echo "RECORDING ${1}s"; }
 
+# The Hailo chip runs one program at a time. hailo-ollama keeps Dave's model on the chip
+# for 5 minutes after his last answer; detection started in that window records video
+# with NO detections. Warn (but still record) so that never happens silently.
+_vx_chip_check() {
+  local exp
+  exp=$(curl -s -m 2 http://localhost:8000/api/ps 2>/dev/null \
+    | python3 -c 'import sys,json
+try:
+    m = json.load(sys.stdin).get("models", [])
+    print(m[0].get("expires_at", "") if m else "")
+except Exception:
+    print("")' 2>/dev/null)
+  [[ -z "$exp" ]] && return 0
+  echo "WARNING: Dave is holding the AI chip until $(date -d "$exp" +%H:%M:%S 2>/dev/null || echo 'about 5 min after his last answer')."
+  echo "         Video records, but detection will NOT run until then."
+  echo "         Free the chip now with: vx-ai-restart   (then start again)"
+  return 1
+}
+
 vx-detect() {
   local secs="${1:-15}" ts; ts=$(date +%Y%m%d-%H%M%S)
   mkdir -p "$VORTEX_MEDIA"
   local vid="$VORTEX_MEDIA/detect-$ts.mp4" out="$VORTEX_LOGS/detections-$ts.jsonl"
+  _vx_chip_check
   _vx_countdown "$secs"
   rpicam-vid -n -v 2 -t "$((secs * 1000))" --width 1280 --height 720 --codec libav -o "$vid" \
     --post-process-file "$VORTEX_ASSETS/hailo_yolov8_inference.json" 2>&1 \
@@ -118,11 +140,19 @@ _vrec_pid() {
 vrec() {
   local secs="${1:-600}" ts vid out
   if _vrec_pid >/dev/null; then echo "Already recording:"; vstat; return 1; fi
+  _vx_chip_check
   ts=$(date +%Y%m%d-%H%M%S)
   mkdir -p "$VORTEX_MEDIA" "$VORTEX_REC_STATE"
   vid="$VORTEX_MEDIA/flight-$ts.ts"; out="$VORTEX_LOGS/detections-$ts.jsonl"
-  printf '%s\n%s\n%s\n%s\n' "$vid" "$out" "$(date +%s)" "$secs" > "$VORTEX_REC_STATE/info"
-  rm -f "$VORTEX_REC_STATE/pid"
+  local tel="$VORTEX_LOGS/flight-$ts.jsonl"
+  printf '%s\n%s\n%s\n%s\n%s\n' "$vid" "$out" "$(date +%s)" "$secs" "$tel" > "$VORTEX_REC_STATE/info"
+  rm -f "$VORTEX_REC_STATE/pid" "$VORTEX_REC_STATE/logpid"
+  # Telemetry logger (read-only, listens to the Pixhawk on USB). Writes nothing if no Pixhawk.
+  if [[ -x "$VORTEX_LOGGER_PY" ]]; then
+    setsid "$VORTEX_LOGGER_PY" "$VORTEX_REPO/logger/telemetry_logger.py" --seconds "$secs" --ts "$ts" \
+      --pidfile "$VORTEX_REC_STATE/logpid" </dev/null >"$VORTEX_REC_STATE/logger.out" 2>&1 &
+    disown 2>/dev/null
+  fi
   setsid bash -c '
     echo $$ > "$1/pid"
     rpicam-vid -n -v 2 -t "$2" --width 1280 --height 720 --codec libav --libav-format mpegts -o "$3" \
@@ -143,6 +173,8 @@ vrec() {
   if _vrec_pid >/dev/null && pgrep -x rpicam-vid >/dev/null; then
     echo "RECORDING (auto-stop in ${secs}s). vstop to stop early."
     echo "video: $vid"
+    if [[ -e /dev/ttyACM0 ]]; then echo "telemetry: Pixhawk on USB, logging to $tel"
+    else echo "telemetry: Pixhawk NOT on USB (plug it in; the logger keeps waiting for it)"; fi
   else
     echo "Recording did not start. Try: vx-detect 5  (shows the camera error)"; return 1
   fi
@@ -154,6 +186,7 @@ vstop() {
   # TERM, not INT: background jobs started without job control (ssh from the Mac,
   # Termius) ignore SIGINT. The .ts file is valid however rpicam-vid exits.
   pkill -TERM -g "$pid" -x rpicam-vid
+  [[ -f "$VORTEX_REC_STATE/logpid" ]] && kill -TERM "$(cat "$VORTEX_REC_STATE/logpid")" 2>/dev/null
   echo "Stopping..."
   for i in $(seq 1 20); do _vrec_pid >/dev/null || break; sleep 1; done
   if _vrec_pid >/dev/null; then echo "Still finishing (converting to mp4). Run vstat in a few seconds."; fi
@@ -161,9 +194,9 @@ vstop() {
 }
 
 vstat() {
-  local vid out start secs now f
+  local vid out start secs tel now f last
   if [[ -f "$VORTEX_REC_STATE/info" ]]; then
-    { read -r vid; read -r out; read -r start; read -r secs; } < "$VORTEX_REC_STATE/info"
+    { read -r vid; read -r out; read -r start; read -r secs; read -r tel; } < "$VORTEX_REC_STATE/info"
   fi
   if _vrec_pid >/dev/null; then
     now=$(date +%s); echo "RECORDING for $((now - start))s of ${secs}s"
@@ -174,6 +207,15 @@ vstat() {
     for f in "$vid" "${vid%.ts}.mp4"; do [[ -f "$f" ]] && echo "video: $f ($(du -h "$f" | cut -f1))"; done
   fi
   [[ -n "${out:-}" ]] && echo "log:   $out ($(wc -l < "$out" 2>/dev/null || echo 0) detections)"
+  if [[ -n "${tel:-}" && -f "$tel" ]]; then
+    last=$(tail -n 1 "$tel" | python3 -c 'import sys,json
+try:
+    r = json.loads(sys.stdin.read()); print("mode {mode}, armed {armed}, alt {alt} m, batt {batt_v} V, sats {sats}".format(**r))
+except Exception: print("?")' 2>/dev/null)
+    echo "telem: $tel ($(wc -l < "$tel") rows; now: $last)"
+  elif [[ -n "${tel:-}" ]]; then
+    echo "telem: none (Pixhawk not heard)"
+  fi
 }
 
 vx-fakeflight() { python3 "$VORTEX_REPO/scripts/make_fake_flight.py" "$VORTEX_LOGS"; }

@@ -1,7 +1,7 @@
 """
 title: Vortex Flight Log Filter
 author: Vortex team (CIS 116, SUNY Ulster)
-version: 0.2.0
+version: 0.3.0
 description: Reads the newest flight log and detection log from /logs, computes the facts in Python, and hands them to Dave so he never has to calculate or guess.
 """
 
@@ -75,6 +75,16 @@ class Filter:
         facts = [f"Latest flight log: {name} ({len(rows)} samples)"]
 
         t = self._nums(rows, "t")
+        # Real logs (logger/telemetry_logger.py) carry "armed": count only armed time as
+        # flight, so time on the ground before takeoff and after landing is not "flight".
+        if any("armed" in r for r in rows):
+            armed_t = self._nums([r for r in rows if r.get("armed") is True], "t")
+            if len(armed_t) < 2:
+                facts.append(
+                    "The drone was never armed in this log, so it did not fly "
+                    "(bench test or ground recording only)"
+                )
+            t = armed_t
         if len(t) >= 2:
             dur = int(round(max(t) - min(t)))
             mins, secs = divmod(dur, 60)
@@ -121,9 +131,12 @@ class Filter:
                 pass
 
         if not kept:
+            # Dave is told to copy the 'Everything the camera detected' line, so it must
+            # exist even when the log is empty, or he answers with the bare phrase.
             return [
-                f"Latest camera detection log: {name}. "
-                f"Nothing was detected with confidence {self.valves.min_conf:.2f} or higher."
+                f"Latest camera detection log: {name}",
+                f"Everything the camera detected: nothing "
+                f"(no object with confidence {self.valves.min_conf:.2f} or higher)",
             ]
 
         stats = {}
