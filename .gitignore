@@ -216,3 +216,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Vortex: local notes, media and logs stay off GitHub
+NEXT.md
+*.mp4
+*.mkv
+*.ts
+*.jsonl
