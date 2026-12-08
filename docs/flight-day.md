@@ -36,6 +36,7 @@ hotspot IP from `hostname -I`), user `ml`. Save the commands below as Termius sn
 | Snippet | Command | What it does |
 |---|---|---|
 | health | `vx-health` | one-screen status |
+| chat | `vx-chat` | is Dave up? prints the Open WebUI address to open on the phone |
 | rec | `vrec 900` | start video + detections + telemetry, auto-stop 15 min |
 | stop | `vstop` | stop recording, files finalized |
 | stat | `vstat` | recording? file sizes, detections, latest telemetry |

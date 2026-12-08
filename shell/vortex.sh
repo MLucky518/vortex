@@ -20,6 +20,7 @@ Vortex commands
   vx-ai-restart    restart the LLM server and Open WebUI (asks for sudo)
   vx-ai-logs       last 50 lines of the LLM server log
   vx-filter-check  is the Open WebUI log filter enabled? (is_active must be 1)
+  vx-chat          is Open WebUI (Dave) up, and the addresses to open it from a phone or laptop
   vrec [s]         FLIGHT: start recording video + detection log + Pixhawk telemetry
                    (if plugged in by USB) in the background,
                    stops by itself after s seconds (default 600 = 10 min). Survives SSH dropping
@@ -67,6 +68,21 @@ vx-ai-logs() { journalctl -u hailo-ollama -n 50 --no-pager 2>/dev/null || sudo j
 
 vx-filter-check() {
   docker exec open-webui python3 -c "import sqlite3;c=sqlite3.connect('/app/backend/data/webui.db');[print(r) for r in c.execute('select id,is_active,is_global from function')]"
+}
+
+vx-chat() {
+  local code ip
+  code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' http://localhost:8080/ 2>/dev/null)
+  if [[ "$code" == "200" ]]; then echo "Open WebUI is UP. Open Dave in a browser at:"
+  else echo "Open WebUI is NOT answering (HTTP ${code:-none}). Try: vx-ai-restart"; fi
+  # Tailscale: works from anywhere the phone/laptop also runs Tailscale
+  if ip=$(tailscale ip -4 2>/dev/null | head -1) && [[ -n "$ip" ]]; then
+    echo "  Tailscale:  http://vortex-pi:8080   (or http://$ip:8080)"
+  fi
+  # Wifi / hotspot: works from a device on the same network (the phone running the hotspot)
+  ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^(wlan|eth)/ {split($4, a, "/"); print $2, a[1]}' \
+    | while read -r dev ip; do echo "  ${dev}:      http://$ip:8080   (same wifi or the phone's hotspot)"; done
+  echo "Pick Dave from the model list. Mic button needs https or localhost (see CLAUDE.md T11)."
 }
 
 _vx_countdown() { local i; for i in 3 2 1; do echo "$i..."; sleep 1; done; echo "RECORDING ${1}s"; }
