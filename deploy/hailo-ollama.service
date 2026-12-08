@@ -1,0 +1,24 @@
+# Installed 2026-11-29 at /etc/systemd/system/hailo-ollama.service
+# Starts the Hailo LLM server (Ollama-compatible API on localhost:8000) at boot.
+#
+# Install or update:
+#   sudo cp deploy/hailo-ollama.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now hailo-ollama
+
+[Unit]
+Description=Hailo Ollama LLM server (Vortex)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ml
+Environment=HOME=/home/ml
+# HailoRT writes hailort.log into the working directory; / is not writable by ml.
+WorkingDirectory=/home/ml
+ExecStart=/usr/bin/hailo-ollama
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
